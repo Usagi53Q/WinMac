@@ -958,6 +958,164 @@ fn balanced_render_dimensions() {
     }
 }
 
+/// 当设置 `WINMAC_FORCE_NATIVE_TAA=1` 时，拦截 `frame_upscaler_pick_mode`（title+0x7e93f0），
+/// 在 Series S 档位下将原本返回的模式 7（FidelityFX）切换为模式 6（RAGE 9 引擎自带原生时间抗锯齿 TAA），
+/// 从而同时保留 Series S 正常比例的 HUD/字幕 与 原生 TAA 丝滑干净画质。
+static PICK_NATIVE_TAA_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn pick_native_taa() -> u32 {
+    // 安全性：原始无参函数返回 u32 超分模式编号（6=引擎原生TAA，7=FidelityFX）。
+    let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_NATIVE_TAA_ORIG.load(Ordering::Acquire)) };
+    let picked = original();
+    let answered = if picked == 7 { 6 } else { picked };
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(picked, answered, "WINMAC_FORCE_NATIVE_TAA=1: switching upscaler pick to engine native TAA (mode 6)");
+    }
+    answered
+}
+
+pub fn force_native_taa(base: usize) {
+    if !std::env::var("WINMAC_FORCE_NATIVE_TAA").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let pick = winmac_game::hooks::Function {
+        rva: 0x007E_93F0,
+        entry: &[0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0x6D, 0xF0, 0x3A, 0x07, 0x00],
+        rip_relative: &[6],
+    };
+    let group = [("upscaler pick native TAA", &pick, pick_native_taa as *const () as usize, &PICK_NATIVE_TAA_ORIG)];
+    if group_matches(base, &group) && place_group(base, &group) {
+        println!("upscaler       native TAA forced on (WINMAC_FORCE_NATIVE_TAA=1, mode 7 -> mode 6)");
+    } else {
+        println!("upscaler       native TAA hook not placed (bytes mismatch)");
+    }
+}
+
+/// 拦截游戏设置块应用函数 `frame_settings_mgr_apply`（title+0x1d70c40），
+/// 通过环境变量 `WINMAC_FRAME_SET=<offset>:<u8|u32|f32>:<value>,...` 精准降级安全图形项，
+/// 不影响人物皮肤与室内光影。
+const SETTINGS_APPLY_RVA: usize = 0x01D7_0C40;
+const SETTINGS_APPLY_ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+const SETTINGS_BLOCK_LEN: usize = 0x6F8;
+static SETTINGS_APPLY_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+enum FrameFieldValue {
+    U8(u8),
+    U32(u32),
+    F32(f32),
+}
+
+static FRAME_SET_FIELDS: std::sync::OnceLock<Vec<(usize, FrameFieldValue)>> = std::sync::OnceLock::new();
+
+fn frame_set_fields() -> &'static [(usize, FrameFieldValue)] {
+    FRAME_SET_FIELDS.get_or_init(|| {
+        let Ok(text) = std::env::var("WINMAC_FRAME_SET") else { return Vec::new() };
+        text.split(',')
+            .filter(|f| !f.trim().is_empty())
+            .filter_map(|f| {
+                let mut p = f.trim().split(':');
+                let off = usize::from_str_radix(p.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+                let kind = p.next()?.trim();
+                let v = p.next()?.trim();
+                let value = match kind {
+                    "u8" => FrameFieldValue::U8(v.parse().ok()?),
+                    "u32" => FrameFieldValue::U32(v.parse::<i64>().ok()? as u32),
+                    "f32" => FrameFieldValue::F32(v.parse().ok()?),
+                    _ => return None,
+                };
+                let size = match value {
+                    FrameFieldValue::U8(_) => 1,
+                    _ => 4,
+                };
+                (off + size <= SETTINGS_BLOCK_LEN).then_some((off, value))
+            })
+            .collect()
+    })
+}
+
+extern "C" fn on_settings_apply(settings: u64) {
+    if settings < 0x1_0000 || settings >> 47 != 0 {
+        return;
+    }
+    let block = settings as *mut u8;
+    let fields = frame_set_fields();
+    for &(off, value) in fields {
+        // 安全性：偏移与字节宽度已在解析时校验在 0x6F8 字节设置块范围内。
+        unsafe {
+            match value {
+                FrameFieldValue::U8(v) => block.add(off).write(v),
+                FrameFieldValue::U32(v) => block.add(off).cast::<u32>().write_unaligned(v),
+                FrameFieldValue::F32(v) => block.add(off).cast::<f32>().write_unaligned(v),
+            }
+        }
+    }
+    if !fields.is_empty() {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(fields = fields.len(), "WINMAC_FRAME_SET: safe graphics overrides applied");
+        }
+    }
+}
+
+#[unsafe(naked)]
+extern "C" fn settings_apply_detour() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "mov rcx, rdx",
+        "call {applying}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        applying = sym on_settings_apply,
+        original = sym SETTINGS_APPLY_ORIG,
+    )
+}
+
+pub fn frame_settings(base: usize) {
+    let fields = frame_set_fields();
+    if fields.is_empty() {
+        return;
+    }
+    let apply = winmac_game::hooks::Function {
+        rva: SETTINGS_APPLY_RVA,
+        entry: &SETTINGS_APPLY_ENTRY,
+        rip_relative: &[],
+    };
+    let group = [("frame settings apply", &apply, settings_apply_detour as *const () as usize, &SETTINGS_APPLY_ORIG)];
+    if group_matches(base, &group) && place_group(base, &group) {
+        println!("frame settings hook placed: {} fields set (WINMAC_FRAME_SET)", fields.len());
+    }
+}
+
 #[test]
 fn render_percent_is_bounded_and_grid_aligned() {
     assert_eq!(render_percent("balanced"), Some(58));

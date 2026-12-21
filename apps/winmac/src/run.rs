@@ -838,6 +838,9 @@ pub fn run(
     if !custom_render_scale {
         crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
     }
+    // 移植本地优化：支持 Series S 强制模式 6 原生 TAA 与安全 18 项 GPU 减负
+    crate::hooks::force_native_taa(image.base());
+    crate::hooks::frame_settings(image.base());
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
