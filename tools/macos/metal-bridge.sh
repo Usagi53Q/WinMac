@@ -998,7 +998,13 @@ static void install_mouse_monitor_main(void)
             unsigned short kc = event.keyCode;
             const char *layout = getenv("WINMAC_KEYMAP");
             unsigned short capture_key = layout && !strcasecmp(layout, "xbox") ? 100 : 97; // F8 or F6
-            if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
+            // 本地增强：WINMAC_ESC_RELEASES_MOUSE=1 允许单独按 Esc 释放鼠标（按键仍会传递给游戏打开暂停菜单）
+            static int esc_releases = -1;
+            if (esc_releases < 0) {
+                const char *v = getenv("WINMAC_ESC_RELEASES_MOUSE");
+                esc_releases = v && *v && !env_off("WINMAC_ESC_RELEASES_MOUSE");
+            }
+            if (kc == 53 && (esc_releases || (event.modifierFlags & NSEventModifierFlagOption))) { // Option+Esc 或开启后单按 Esc 释放鼠标捕获
                 if (mouse_captured) set_mouse_captured_main(0);
             } else if (kc == capture_key) {
                 if (mouse_captured) {
